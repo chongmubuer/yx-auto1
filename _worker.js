@@ -41,6 +41,18 @@ function getConfigValue(key, defaultValue) {
     return defaultValue || '';
 }
 
+function utf8ToBase64(str) {
+    return btoa(encodeURIComponent(str).replace(/%([0-9A-F]{2})/g, (_, p1) => String.fromCharCode('0x' + p1)));
+}
+
+function decodeBase64UrlUtf8(b64url) {
+    const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    const binary = atob(padded);
+    const bytes = Uint8Array.from(binary, c => c.charCodeAt(0));
+    return new TextDecoder('utf-8').decode(bytes);
+}
+
 // 获取动态IP列表（支持IPv4/IPv6和运营商筛选）
 async function fetchDynamicIPs(ipv4Enabled = true, ipv6Enabled = true, ispMobile = true, ispUnicom = true, ispTelecom = true) {
     const v4Url = "https://www.wetest.vip/page/cloudflare/address_v4.html";
@@ -443,7 +455,7 @@ function generateVMessLinksFromSource(list, user, workerDomain, disableNonTLS = 
                 vmessConfig.sni = workerDomain;
                 vmessConfig.fp = "chrome";
             }
-            const vmessBase64 = btoa(JSON.stringify(vmessConfig));
+            const vmessBase64 = utf8ToBase64(JSON.stringify(vmessConfig));
             links.push(`vmess://${vmessBase64}`);
         });
     });
@@ -629,7 +641,7 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
             subscriptionContent = generateQuantumultConfig(finalLinks);
             break;
         default:
-            subscriptionContent = btoa(finalLinks.join('\n'));
+            subscriptionContent = utf8ToBase64(finalLinks.join('\n'));
     }
     
     return new Response(subscriptionContent, {
@@ -710,7 +722,7 @@ function generateSurgeConfig(links) {
 
 // 生成Quantumult配置
 function generateQuantumultConfig(links) {
-    return btoa(links.join('\n'));
+    return utf8ToBase64(links.join('\n'));
 }
 
 // 在线测试延迟 - 测试IP或域名的延迟
@@ -1456,9 +1468,13 @@ function generateHomePage(scuValue) {
             const baseUrl = currentUrl.origin;
             let subscriptionUrl = \`\${baseUrl}/\${uuid}/sub?domain=\${encodeURIComponent(domain)}&epd=\${switches.switchDomain ? 'yes' : 'no'}&epi=\${switches.switchIP ? 'yes' : 'no'}&egi=\${switches.switchGitHub ? 'yes' : 'no'}\`;
             
-            // 添加GitHub优选URL
+            // 添加GitHub优选URL（使用URL安全Base64避免订阅转换拦截明文链接报403）
             if (githubUrl) {
-                subscriptionUrl += \`&piu=\${encodeURIComponent(githubUrl)}\`;
+                const b64 = btoa(unescape(encodeURIComponent(githubUrl)))
+                    .replace(/\\+/g, '-')
+                    .replace(/\\//g, '_')
+                    .replace(/=+$/, '');
+                subscriptionUrl += \`&piu64=\${b64}\`;
             }
             
             // 添加协议选择
@@ -1907,8 +1923,21 @@ export default {
             epd = url.searchParams.get('epd') !== 'no';
             epi = url.searchParams.get('epi') !== 'no';
             egi = url.searchParams.get('egi') !== 'no';
-            const piuParams = url.searchParams.getAll('piu').map(s => s.trim()).filter(Boolean);
-            const piu = piuParams.length > 0 ? piuParams.join('\n') : (env?.PIU || defaultIPURL);
+            const piuChunks = [];
+            for (const raw64 of url.searchParams.getAll('piu64')) {
+                const trimmed = raw64.trim();
+                if (!trimmed) continue;
+                try {
+                    piuChunks.push(decodeBase64UrlUtf8(trimmed));
+                } catch (e) {
+                    console.error('piu64解码失败:', e);
+                }
+            }
+            for (const rawPlain of url.searchParams.getAll('piu')) {
+                const trimmed = rawPlain.trim();
+                if (trimmed) piuChunks.push(trimmed);
+            }
+            const piu = piuChunks.length > 0 ? piuChunks.join('\n') : (env?.PIU || defaultIPURL);
             
             // 协议选择
             const evEnabled = url.searchParams.get('ev') === 'yes' || (url.searchParams.get('ev') === null && ev);
