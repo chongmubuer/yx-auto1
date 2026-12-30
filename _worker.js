@@ -652,56 +652,513 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
     });
 }
 
-// 生成Clash配置（简化版，返回YAML格式）
+// 生成Clash / Mihomo优化配置（适配 OpenClash & Clash Verge Rev）
 function generateClashConfig(links) {
-    let yaml = 'port: 7890\n';
-    yaml += 'socks-port: 7891\n';
-    yaml += 'allow-lan: false\n';
-    yaml += 'mode: rule\n';
-    yaml += 'log-level: info\n\n';
-    yaml += 'proxies:\n';
-    
-    const proxyNames = [];
-    links.forEach((link, index) => {
-        const name = decodeURIComponent(link.split('#')[1] || `节点${index + 1}`);
-        proxyNames.push(name);
-        const addrMatch = link.match(/@(\[[^\]]+\]|[^:\/?#]+):(\d+)/);
-        const server = (addrMatch?.[1] || '').replace(/^\[|\]$/g, '');
-        const port = parseInt(addrMatch?.[2] || '443', 10);
-        const uuid = link.match(/vless:\/\/([^@]+)@/)?.[1] || '';
-        const tls = link.includes('security=tls');
-        const rawPath = link.match(/path=([^&#]+)/)?.[1] || '/';
-        const path = decodeURIComponent(rawPath);
-        const host = link.match(/host=([^&#]+)/)?.[1] || '';
-        const sni = link.match(/sni=([^&#]+)/)?.[1] || '';
-        
-        yaml += `  - name: ${JSON.stringify(name)}\n`;
-        yaml += `    type: vless\n`;
-        yaml += `    server: ${JSON.stringify(server)}\n`;
-        yaml += `    port: ${port}\n`;
-        yaml += `    uuid: ${JSON.stringify(uuid)}\n`;
-        yaml += `    tls: ${tls}\n`;
-        yaml += `    network: ws\n`;
-        yaml += `    ws-opts:\n`;
-        yaml += `      path: ${JSON.stringify(path)}\n`;
-        yaml += `      headers:\n`;
-        yaml += `        Host: ${JSON.stringify(host)}\n`;
-        if (sni) {
-            yaml += `    servername: ${JSON.stringify(sni)}\n`;
+    const safeDecode = (str) => {
+        if (!str) return '';
+        try {
+            return decodeURIComponent(str);
+        } catch (e) {
+            return str;
+        }
+    };
+
+    const parseQuery = (qs) => {
+        const map = {};
+        if (!qs) return map;
+        for (const pair of qs.split('&')) {
+            if (!pair) continue;
+            const eq = pair.indexOf('=');
+            if (eq === -1) {
+                map[safeDecode(pair)] = '';
+            } else {
+                map[safeDecode(pair.slice(0, eq))] = safeDecode(pair.slice(eq + 1));
+            }
+        }
+        return map;
+    };
+
+    const usedNames = new Set();
+    const makeUniqueName = (raw) => {
+        const base = String(raw || '').replace(/[\r\n\t]+/g, ' ').trim() || '节点';
+        if (!usedNames.has(base)) {
+            usedNames.add(base);
+            return base;
+        }
+        let idx = 2;
+        while (usedNames.has(`${base}-${idx}`)) idx++;
+        const finalName = `${base}-${idx}`;
+        usedNames.add(finalName);
+        return finalName;
+    };
+
+    const uriRe = /^([a-z0-9+.-]+):\/\/([^/?#]+)@(\[[^\]]+\]|[^:/?#]+)(?::(\d+))?(?:\/[^?#]*)?(?:\?([^#]*))?(?:#(.*))?$/i;
+    const parsedProxies = [];
+
+    links.forEach((rawLink, index) => {
+        const link = String(rawLink || '').trim();
+        if (!link) return;
+
+        if (/^vmess:\/\//i.test(link)) {
+            try {
+                const obj = JSON.parse(decodeBase64UrlUtf8(link.slice(8).trim()));
+                const server = String(obj.add || '').replace(/^\[|\]$/g, '');
+                const port = parseInt(obj.port || '443', 10);
+                if (!server || !port || !obj.id) return;
+                const name = makeUniqueName(obj.ps || `VMess-${index + 1}`);
+                const tls = String(obj.tls || '').toLowerCase() === 'tls';
+                const net = String(obj.net || 'ws').toLowerCase();
+                const proxy = {
+                    name,
+                    type: 'vmess',
+                    server,
+                    port,
+                    uuid: String(obj.id),
+                    alterId: parseInt(obj.aid || '0', 10) || 0,
+                    cipher: obj.scy || 'auto',
+                    udp: true,
+                    tls,
+                    'skip-cert-verify': false,
+                    network: net,
+                };
+                if (tls && (obj.sni || obj.host)) {
+                    proxy.servername = obj.sni || obj.host;
+                }
+                if (net === 'ws') {
+                    proxy['ws-opts'] = {
+                        path: obj.path || '/',
+                        headers: { Host: obj.host || obj.sni || server },
+                    };
+                }
+                parsedProxies.push({ proxy, isDirectFast: false });
+            } catch (e) {
+                // Skip invalid vmess link
+            }
+            return;
+        }
+
+        const m = link.match(uriRe);
+        if (!m) return;
+        const scheme = m[1].toLowerCase();
+        const userInfo = safeDecode(m[2]);
+        const server = m[3].replace(/^\[|\]$/g, '');
+        const port = parseInt(m[4] || '443', 10);
+        const params = parseQuery(m[5] || '');
+        const remark = safeDecode(m[6] || '') || `${scheme}-${index + 1}`;
+        if (!server || !port || port < 1 || port > 65535) return;
+
+        if (scheme === 'vless') {
+            const security = (params.security || '').toLowerCase();
+            const network = (params.type || 'ws').toLowerCase();
+            const name = makeUniqueName(remark);
+            if (security === 'reality') {
+                const proxy = {
+                    name,
+                    type: 'vless',
+                    server,
+                    port,
+                    uuid: userInfo,
+                    udp: true,
+                    tls: true,
+                    network: network || 'tcp',
+                };
+                if (params.flow) proxy.flow = params.flow;
+                if (params.sni) proxy.servername = params.sni;
+                proxy['client-fingerprint'] = params.fp || 'chrome';
+                proxy['reality-opts'] = {
+                    'public-key': params.pbk || '',
+                    'short-id': params.sid || '',
+                };
+                parsedProxies.push({ proxy, isDirectFast: true });
+            } else {
+                const tls = security === 'tls';
+                const sni = params.sni || '';
+                const proxy = {
+                    name,
+                    type: 'vless',
+                    server,
+                    port,
+                    uuid: userInfo,
+                    udp: true,
+                    tls,
+                    'skip-cert-verify': params.allowInsecure === '1' || params.allowInsecure === 'true',
+                    network,
+                };
+                if (tls) {
+                    if (sni) proxy.servername = sni;
+                    proxy['client-fingerprint'] = params.fp || 'chrome';
+                }
+                if (network === 'ws') {
+                    proxy['ws-opts'] = {
+                        path: params.path || '/',
+                        headers: { Host: params.host || sni || server },
+                    };
+                }
+                parsedProxies.push({ proxy, isDirectFast: false });
+            }
+        } else if (scheme === 'hysteria2' || scheme === 'hy2') {
+            const name = makeUniqueName(remark);
+            const insecure = params.insecure === '1' || params.insecure === 'true';
+            const proxy = {
+                name,
+                type: 'hysteria2',
+                server,
+                port,
+                password: userInfo,
+                'skip-cert-verify': insecure,
+            };
+            if (params.mport) proxy.ports = params.mport;
+            if (params.sni) proxy.sni = params.sni;
+            if (params.alpn) {
+                const alpnList = params.alpn.split(',').map(a => a.trim()).filter(Boolean);
+                if (alpnList.length > 0) proxy.alpn = alpnList;
+            }
+            if (params.obfs) {
+                proxy.obfs = params.obfs;
+                if (params['obfs-password']) proxy['obfs-password'] = params['obfs-password'];
+            }
+            parsedProxies.push({ proxy, isDirectFast: true });
+        } else if (scheme === 'trojan') {
+            const name = makeUniqueName(remark);
+            const network = (params.type || 'ws').toLowerCase();
+            const sni = params.sni || server;
+            const proxy = {
+                name,
+                type: 'trojan',
+                server,
+                port,
+                password: userInfo,
+                udp: true,
+                sni,
+                'skip-cert-verify': params.allowInsecure === '1' || params.allowInsecure === 'true',
+                'client-fingerprint': params.fp || 'chrome',
+                network,
+            };
+            if (network === 'ws') {
+                proxy['ws-opts'] = {
+                    path: params.path || '/',
+                    headers: { Host: params.host || sni || server },
+                };
+            }
+            parsedProxies.push({ proxy, isDirectFast: false });
         }
     });
-    
-    yaml += '\nproxy-groups:\n';
-    yaml += '  - name: PROXY\n';
-    yaml += '    type: select\n';
-    yaml += `    proxies: [${proxyNames.map(n => JSON.stringify(n)).join(', ')}]\n`;
-    yaml += '\nrules:\n';
-    yaml += '  - DOMAIN-SUFFIX,local,DIRECT\n';
-    yaml += '  - IP-CIDR,127.0.0.0/8,DIRECT\n';
-    yaml += '  - GEOIP,CN,DIRECT\n';
-    yaml += '  - MATCH,PROXY\n';
-    
-    return yaml;
+
+    const formatYamlProxy = (p) => {
+        const lines = [];
+        lines.push(`  - name: ${JSON.stringify(p.name)}`);
+        for (const [k, v] of Object.entries(p)) {
+            if (k === 'name' || v === undefined) continue;
+            if (k === 'ws-opts') {
+                lines.push(`    ws-opts:`);
+                lines.push(`      path: ${JSON.stringify(v.path)}`);
+                lines.push(`      headers:`);
+                lines.push(`        Host: ${JSON.stringify(v.headers.Host)}`);
+            } else if (k === 'reality-opts') {
+                lines.push(`    reality-opts:`);
+                lines.push(`      public-key: ${JSON.stringify(v['public-key'])}`);
+                lines.push(`      short-id: ${JSON.stringify(v['short-id'])}`);
+            } else if (Array.isArray(v)) {
+                lines.push(`    ${k}: [${v.map(item => JSON.stringify(item)).join(', ')}]`);
+            } else if (typeof v === 'number' || typeof v === 'boolean') {
+                lines.push(`    ${k}: ${v}`);
+            } else {
+                lines.push(`    ${k}: ${JSON.stringify(v)}`);
+            }
+        }
+        return lines.join('\n');
+    };
+
+    const allNames = parsedProxies.map(item => item.proxy.name);
+    const directFastNames = parsedProxies.filter(item => item.isDirectFast).map(item => item.proxy.name);
+    const fallbackNames = [
+        ...directFastNames,
+        ...allNames.filter(n => !directFastNames.includes(n)),
+    ];
+
+    const bucketDefs = [
+        { name: '⚡ 直连高速', test: (item) => item.isDirectFast },
+        { name: '🌐 IPv6优选', test: (item) => item.proxy.server.includes(':') },
+        { name: '🇭🇰 香港节点', test: (item) => /港|(?<![a-z0-9])(hk|hong\s*kong)(?![a-z0-9])/i.test(item.proxy.name) },
+        { name: '🇹🇼 台湾节点', test: (item) => /台|宝岛|(?<![a-z0-9])(tw|taiwan)(?![a-z0-9])/i.test(item.proxy.name) },
+        { name: '🇯🇵 日本节点', test: (item) => /日|(?<![a-z0-9])(jp|japan|tokyo|osaka)(?![a-z0-9])/i.test(item.proxy.name) },
+        { name: '🇸🇬 狮城节点', test: (item) => /新|狮城|印加坡|(?<![a-z0-9])(sg|singapore)(?![a-z0-9])/i.test(item.proxy.name) },
+        { name: '🇰🇷 韩国节点', test: (item) => /韩|泡菜|(?<![a-z0-9])(kr|korea)(?![a-z0-9])/i.test(item.proxy.name) },
+        { name: '🇺🇸 美国节点', test: (item) => /美|战争贩子|(?<![a-z0-9])(us|united\s*states|lax|sjc)(?![a-z0-9])/i.test(item.proxy.name) },
+        { name: '🇪🇺 欧洲节点', test: (item) => /德|英|法|荷|欧洲|欧盟|元首|(?<![a-z0-9])(de|uk|fr|nl|eu)(?![a-z0-9])/i.test(item.proxy.name) },
+        { name: '🇨🇳 三网优选', test: (item) => /移动|联通|电信|三网|(?<![a-z0-9])(cmcc|cucc|ctcc|seeck)(?![a-z0-9])/i.test(item.proxy.name) },
+    ];
+
+    const dynamicGroups = [];
+    const dynamicGroupNames = [];
+    for (const def of bucketDefs) {
+        const matched = parsedProxies.filter(def.test).map(item => item.proxy.name);
+        if (matched.length > 0) {
+            dynamicGroups.push({
+                name: def.name,
+                type: 'url-test',
+                url: 'https://www.gstatic.com/generate_204',
+                interval: 300,
+                tolerance: 50,
+                lazy: true,
+                proxies: matched,
+            });
+            dynamicGroupNames.push(def.name);
+        }
+    }
+
+    const basePool = allNames.length > 0 ? allNames : ['DIRECT'];
+    const fallbackPool = fallbackNames.length > 0 ? fallbackNames : ['DIRECT'];
+
+    const utilityGroups = [
+        {
+            name: '⚡ 自动测速',
+            type: 'url-test',
+            url: 'https://www.gstatic.com/generate_204',
+            interval: 300,
+            tolerance: 50,
+            lazy: true,
+            proxies: basePool,
+        },
+        {
+            name: '🛡️ 故障转移',
+            type: 'fallback',
+            url: 'https://www.gstatic.com/generate_204',
+            interval: 300,
+            lazy: true,
+            proxies: fallbackPool,
+        },
+        {
+            name: '🖐️ 手动选择',
+            type: 'select',
+            proxies: basePool,
+        },
+    ];
+
+    const businessGroups = [
+        { name: '🚀 节点选择', type: 'select', proxies: ['⚡ 自动测速', '🛡️ 故障转移', ...dynamicGroupNames, '🖐️ 手动选择', 'DIRECT'] },
+        { name: '🤖 AI 服务', type: 'select', proxies: ['🚀 节点选择', '⚡ 自动测速', '🛡️ 故障转移', ...dynamicGroupNames, '🖐️ 手动选择'] },
+        { name: '📺 YouTube', type: 'select', proxies: ['🚀 节点选择', '⚡ 自动测速', ...dynamicGroupNames, '🖐️ 手动选择'] },
+        { name: '🔍 Google', type: 'select', proxies: ['🚀 节点选择', '⚡ 自动测速', ...dynamicGroupNames, '🖐️ 手动选择'] },
+        { name: '💻 GitHub', type: 'select', proxies: ['🚀 节点选择', '⚡ 自动测速', ...dynamicGroupNames, '🖐️ 手动选择', 'DIRECT'] },
+        { name: '📲 Telegram', type: 'select', proxies: ['🚀 节点选择', '⚡ 自动测速', ...dynamicGroupNames, '🖐️ 手动选择'] },
+        { name: '🐦 Twitter/X', type: 'select', proxies: ['🚀 节点选择', '⚡ 自动测速', ...dynamicGroupNames, '🖐️ 手动选择'] },
+        { name: '🎬 流媒体', type: 'select', proxies: ['🚀 节点选择', '⚡ 自动测速', ...dynamicGroupNames, '🖐️ 手动选择'] },
+        { name: 'Ⓜ️ 微软服务', type: 'select', proxies: ['🎯 全球直连', '🚀 节点选择', '⚡ 自动测速'] },
+        { name: '🍎 苹果服务', type: 'select', proxies: ['🎯 全球直连', '🚀 节点选择', '⚡ 自动测速'] },
+        { name: '🎵 抖音与国内媒体', type: 'select', proxies: ['🎯 全球直连', '🚀 节点选择'] },
+        { name: '🎯 全球直连', type: 'select', proxies: ['DIRECT', '🚀 节点选择'] },
+        { name: '🛑 广告拦截', type: 'select', proxies: ['REJECT', 'DIRECT'] },
+        { name: '🐟 漏网之鱼', type: 'select', proxies: ['🚀 节点选择', '🎯 全球直连', '⚡ 自动测速'] },
+    ];
+
+    const allGroups = [...businessGroups, ...utilityGroups, ...dynamicGroups];
+
+    const formatYamlGroup = (g) => {
+        const lines = [];
+        lines.push(`  - name: ${JSON.stringify(g.name)}`);
+        lines.push(`    type: ${g.type}`);
+        if (g.url) lines.push(`    url: ${JSON.stringify(g.url)}`);
+        if (g.interval !== undefined) lines.push(`    interval: ${g.interval}`);
+        if (g.tolerance !== undefined) lines.push(`    tolerance: ${g.tolerance}`);
+        if (g.lazy !== undefined) lines.push(`    lazy: ${g.lazy}`);
+        lines.push(`    proxies: [${g.proxies.map(n => JSON.stringify(n)).join(', ')}]`);
+        return lines.join('\n');
+    };
+
+    const mrsBase = 'https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@meta/geo';
+    const domainProviders = [
+        ['private_domain', 'geosite/private.mrs'],
+        ['ads_domain', 'geosite/category-ads-all.mrs'],
+        ['douyin_domain', 'geosite/douyin.mrs'],
+        ['bilibili_domain', 'geosite/bilibili.mrs'],
+        ['apple_cn_domain', 'geosite/apple@cn.mrs'],
+        ['microsoft_cn_domain', 'geosite/microsoft@cn.mrs'],
+        ['steam_cn_domain', 'geosite/steam@cn.mrs'],
+        ['games_cn_domain', 'geosite/category-games@cn.mrs'],
+        ['games_download_cn_domain', 'geosite/category-game-platforms-download@cn.mrs'],
+        ['openai_domain', 'geosite/openai.mrs'],
+        ['anthropic_domain', 'geosite/anthropic.mrs'],
+        ['gemini_domain', 'geosite/google-gemini.mrs'],
+        ['ai_domain', 'geosite/category-ai-!cn.mrs'],
+        ['github_domain', 'geosite/github.mrs'],
+        ['youtube_domain', 'geosite/youtube.mrs'],
+        ['google_domain', 'geosite/google.mrs'],
+        ['telegram_domain', 'geosite/telegram.mrs'],
+        ['twitter_domain', 'geosite/twitter.mrs'],
+        ['netflix_domain', 'geosite/netflix.mrs'],
+        ['disney_domain', 'geosite/disney.mrs'],
+        ['tiktok_domain', 'geosite/tiktok.mrs'],
+        ['spotify_domain', 'geosite/spotify.mrs'],
+        ['reddit_domain', 'geosite/reddit.mrs'],
+        ['apple_domain', 'geosite/apple.mrs'],
+        ['microsoft_domain', 'geosite/microsoft.mrs'],
+        ['geolocation_not_cn', 'geosite/geolocation-!cn.mrs'],
+        ['cn_domain', 'geosite/cn.mrs'],
+    ];
+    const ipProviders = [
+        ['private_ip', 'geoip/private.mrs'],
+        ['telegram_ip', 'geoip/telegram.mrs'],
+        ['google_ip', 'geoip/google.mrs'],
+        ['netflix_ip', 'geoip/netflix.mrs'],
+        ['twitter_ip', 'geoip/twitter.mrs'],
+        ['cn_ip', 'geoip/cn.mrs'],
+    ];
+
+    const providerLines = [];
+    for (const [key, rel] of domainProviders) {
+        providerLines.push(
+            `  ${key}:\n` +
+            `    type: http\n` +
+            `    behavior: domain\n` +
+            `    format: mrs\n` +
+            `    interval: 86400\n` +
+            `    url: ${JSON.stringify(`${mrsBase}/${rel}`)}\n` +
+            `    path: ${JSON.stringify(`./ruleset/${key}.mrs`)}`
+        );
+    }
+    for (const [key, rel] of ipProviders) {
+        providerLines.push(
+            `  ${key}:\n` +
+            `    type: http\n` +
+            `    behavior: ipcidr\n` +
+            `    format: mrs\n` +
+            `    interval: 86400\n` +
+            `    url: ${JSON.stringify(`${mrsBase}/${rel}`)}\n` +
+            `    path: ${JSON.stringify(`./ruleset/${key}.mrs`)}`
+        );
+    }
+
+    const rules = [
+        'RULE-SET,private_domain,🎯 全球直连',
+        'RULE-SET,private_ip,🎯 全球直连,no-resolve',
+        'RULE-SET,ads_domain,🛑 广告拦截',
+        'RULE-SET,douyin_domain,🎵 抖音与国内媒体',
+        'RULE-SET,bilibili_domain,🎵 抖音与国内媒体',
+        'RULE-SET,apple_cn_domain,🎯 全球直连',
+        'RULE-SET,microsoft_cn_domain,🎯 全球直连',
+        'RULE-SET,steam_cn_domain,🎯 全球直连',
+        'RULE-SET,games_cn_domain,🎯 全球直连',
+        'RULE-SET,games_download_cn_domain,🎯 全球直连',
+        'RULE-SET,openai_domain,🤖 AI 服务',
+        'RULE-SET,anthropic_domain,🤖 AI 服务',
+        'RULE-SET,gemini_domain,🤖 AI 服务',
+        'RULE-SET,ai_domain,🤖 AI 服务',
+        'RULE-SET,github_domain,💻 GitHub',
+        'RULE-SET,youtube_domain,📺 YouTube',
+        'RULE-SET,google_domain,🔍 Google',
+        'RULE-SET,telegram_domain,📲 Telegram',
+        'RULE-SET,twitter_domain,🐦 Twitter/X',
+        'RULE-SET,netflix_domain,🎬 流媒体',
+        'RULE-SET,disney_domain,🎬 流媒体',
+        'RULE-SET,tiktok_domain,🎬 流媒体',
+        'RULE-SET,spotify_domain,🎬 流媒体',
+        'RULE-SET,reddit_domain,🚀 节点选择',
+        'RULE-SET,apple_domain,🍎 苹果服务',
+        'RULE-SET,microsoft_domain,Ⓜ️ 微软服务',
+        'RULE-SET,geolocation_not_cn,🚀 节点选择',
+        'RULE-SET,cn_domain,🎯 全球直连',
+        'RULE-SET,telegram_ip,📲 Telegram,no-resolve',
+        'RULE-SET,google_ip,🔍 Google,no-resolve',
+        'RULE-SET,netflix_ip,🎬 流媒体,no-resolve',
+        'RULE-SET,twitter_ip,🐦 Twitter/X,no-resolve',
+        'RULE-SET,cn_ip,🎯 全球直连',
+        'MATCH,🐟 漏网之鱼',
+    ];
+
+    const fakeIpFilters = [
+        '*.lan',
+        '*.local',
+        '+.arpa',
+        'time.*.com',
+        'ntp.*.com',
+        '+.pool.ntp.org',
+        '*.msftconnecttest.com',
+        '*.msftncsi.com',
+        'localhost.ptlogin2.qq.com',
+        '+.market.xiaomi.com',
+        '+.miwifi.com',
+        '+.push.apple.com',
+        '+.cmpassport.com',
+        'id6.me',
+        'open.e.189.cn',
+        'mdn.open.wo.cn',
+        'opencloud.wostore.cn',
+        'auth.wosms.cn',
+        '+.10099.com.cn',
+        'lancache.steamcontent.com',
+    ];
+
+    const sections = [
+        'mixed-port: 7890',
+        'allow-lan: true',
+        'bind-address: "*"',
+        'mode: rule',
+        'log-level: info',
+        'ipv6: true',
+        'unified-delay: true',
+        'tcp-concurrent: true',
+        'keep-alive-interval: 60',
+        'find-process-mode: strict',
+        'external-controller: "127.0.0.1:9090"',
+        '',
+        'profile:',
+        '  store-selected: true',
+        '  store-fake-ip: true',
+        '',
+        'sniffer:',
+        '  enable: true',
+        '  force-dns-mapping: true',
+        '  parse-pure-ip: true',
+        '  sniff:',
+        '    HTTP:',
+        '      ports: [80, 8080-8880]',
+        '      override-destination: true',
+        '    TLS:',
+        '      ports: [443, 8443]',
+        '    QUIC:',
+        '      ports: [443, 8443]',
+        '  skip-domain:',
+        '    - "Mijia Cloud"',
+        '    - "+.push.apple.com"',
+        '',
+        'dns:',
+        '  enable: true',
+        '  ipv6: true',
+        '  use-hosts: true',
+        '  enhanced-mode: fake-ip',
+        '  fake-ip-range: 198.18.0.1/16',
+        '  respect-rules: true',
+        '  default-nameserver:',
+        '    - "223.5.5.5"',
+        '    - "119.29.29.29"',
+        '  proxy-server-nameserver:',
+        '    - "https://dns.alidns.com/dns-query"',
+        '    - "https://doh.pub/dns-query"',
+        '  direct-nameserver:',
+        '    - "https://dns.alidns.com/dns-query"',
+        '    - "https://doh.pub/dns-query"',
+        '  nameserver:',
+        '    - "https://dns.google/dns-query"',
+        '    - "https://cloudflare-dns.com/dns-query"',
+        '  fake-ip-filter:',
+        ...fakeIpFilters.map(f => `    - ${JSON.stringify(f)}`),
+        '',
+        'proxies:',
+        ...parsedProxies.map(item => formatYamlProxy(item.proxy)),
+        '',
+        'proxy-groups:',
+        ...allGroups.map(formatYamlGroup),
+        '',
+        'rule-providers:',
+        ...providerLines,
+        '',
+        'rules:',
+        ...rules.map(r => `  - ${JSON.stringify(r)}`),
+        '',
+    ];
+
+    return sections.join('\n');
 }
 
 // 生成Surge配置
@@ -1280,7 +1737,8 @@ function generateHomePage(scuValue) {
             <div class="form-group" style="margin-top: 24px;">
                 <label>客户端选择</label>
                 <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 10px; margin-top: 8px;">
-                    <button type="button" class="client-btn" onclick="generateClientLink('clash', 'CLASH')">CLASH</button>
+                    <button type="button" class="client-btn" onclick="generateClientLink('clash_direct', 'CLASH (Mihomo优化)')" style="font-size: 13px;">Clash/Mihomo (推荐)</button>
+                    <button type="button" class="client-btn" onclick="generateClientLink('clash', 'CLASH (第三方)')" style="font-size: 13px;">CLASH (第三方转换)</button>
                     <button type="button" class="client-btn" onclick="generateClientLink('clash', 'STASH')">STASH</button>
                     <button type="button" class="client-btn" onclick="generateClientLink('surge', 'SURGE')">SURGE</button>
                     <button type="button" class="client-btn" onclick="generateClientLink('sing-box', 'SING-BOX')">SING-BOX</button>
@@ -1532,9 +1990,21 @@ function generateHomePage(scuValue) {
                         });
                     });
                 }
+            } else if (clientType === 'clash_direct') {
+                finalUrl = subscriptionUrl + '&target=clash';
+                const urlElement = document.getElementById('clientSubscriptionUrl');
+                urlElement.textContent = finalUrl;
+                urlElement.style.display = 'block';
+                schemeUrl = 'clash://install-config?url=' + encodeURIComponent(finalUrl);
+                displayName = 'CLASH (Mihomo优化)';
+                tryOpenApp(schemeUrl, () => {
+                    navigator.clipboard.writeText(finalUrl).then(() => {
+                        alert(displayName + ' 订阅链接已复制');
+                    });
+                });
             } else {
                 const encodedUrl = encodeURIComponent(subscriptionUrl);
-                finalUrl = SUB_CONVERTER_URL + '?target=' + clientType + '&url=' + encodedUrl + '&insert=false&emoji=true&list=false&xudp=false&udp=false&tfo=false&expand=true&scv=false&fdn=false&new_name=true';
+                finalUrl = SUB_CONVERTER_URL + '?target=' + clientType + '&url=' + encodedUrl + '&insert=false&emoji=true&list=false&xudp=false&udp=true&tfo=false&expand=true&scv=false&fdn=false&new_name=true';
                 
                 const urlElement = document.getElementById('clientSubscriptionUrl');
                 urlElement.textContent = finalUrl;
