@@ -119,7 +119,7 @@ async function 整理成数组(内容) {
 }
 
 // 请求优选API
-async function 请求优选API(urls, 默认端口 = '443', 超时时间 = 3000) {
+async function 请求优选API(urls, 默认端口 = '443', 超时时间 = 5000) {
     if (!urls?.length) return [];
     const results = new Set();
     await Promise.allSettled(urls.map(async (url) => {
@@ -128,6 +128,7 @@ async function 请求优选API(urls, 默认端口 = '443', 超时时间 = 3000) 
             const timeoutId = setTimeout(() => controller.abort(), 超时时间);
             const response = await fetch(url, { signal: controller.signal });
             clearTimeout(timeoutId);
+            if (!response.ok) return;
             let text = '';
             try {
                 const buffer = await response.arrayBuffer();
@@ -177,18 +178,21 @@ async function 请求优选API(urls, 默认端口 = '443', 超时时间 = 3000) 
             const isCSV = lines.length > 1 && lines[0].includes(',');
             const IPV6_PATTERN = /^[^\[\]]*:[^\[\]]*:[^\[\]]/;
             if (!isCSV) {
+                const port = new URL(url).searchParams.get('port') || 默认端口;
                 lines.forEach(line => {
                     const hashIndex = line.indexOf('#');
                     const [hostPart, remark] = hashIndex > -1 ? [line.substring(0, hashIndex), line.substring(hashIndex)] : [line, ''];
                     let hasPort = false;
                     if (hostPart.startsWith('[')) {
                         hasPort = /\]:(\d+)$/.test(hostPart);
+                        results.add(hasPort ? line : `${hostPart}:${port}${remark}`);
+                    } else if (IPV6_PATTERN.test(hostPart)) {
+                        results.add(`[${hostPart}]:${port}${remark}`);
                     } else {
                         const colonIndex = hostPart.lastIndexOf(':');
                         hasPort = colonIndex > -1 && /^\d+$/.test(hostPart.substring(colonIndex + 1));
+                        results.add(hasPort ? line : `${hostPart}:${port}${remark}`);
                     }
-                    const port = new URL(url).searchParams.get('port') || 默认端口;
-                    results.add(hasPort ? line : `${hostPart}:${port}${remark}`);
                 });
             } else {
                 const headers = lines[0].split(',').map(h => h.trim());
@@ -447,28 +451,31 @@ function generateVMessLinksFromSource(list, user, workerDomain, disableNonTLS = 
 }
 
 // 从GitHub IP生成链接（VLESS）
-function generateLinksFromNewIPs(list, user, workerDomain, customPath = '/') {
+function generateLinksFromNewIPs(list, user, workerDomain, customPath = '/', disableNonTLS = false) {
     const CF_HTTP_PORTS = [80, 8080, 8880, 2052, 2082, 2086, 2095];
     const CF_HTTPS_PORTS = [443, 2053, 2083, 2087, 2096, 8443];
     const links = [];
     const wsPath = customPath || '/';
+    const encodedPath = encodeURIComponent(wsPath);
     const proto = 'vless';
     
     list.forEach(item => {
         const nodeName = item.name.replace(/\s/g, '_');
         const port = item.port;
+        const safeIP = (item.ip.includes(':') && !item.ip.startsWith('[')) ? `[${item.ip}]` : item.ip;
         
         if (CF_HTTPS_PORTS.includes(port)) {
             const wsNodeName = `${nodeName}-${port}-WS-TLS`;
-            const link = `${proto}://${user}@${item.ip}:${port}?encryption=none&security=tls&sni=${workerDomain}&fp=chrome&type=ws&host=${workerDomain}&path=${wsPath}#${encodeURIComponent(wsNodeName)}`;
+            const link = `${proto}://${user}@${safeIP}:${port}?encryption=none&security=tls&sni=${workerDomain}&fp=chrome&type=ws&host=${workerDomain}&path=${encodedPath}#${encodeURIComponent(wsNodeName)}`;
             links.push(link);
         } else if (CF_HTTP_PORTS.includes(port)) {
+            if (disableNonTLS) return;
             const wsNodeName = `${nodeName}-${port}-WS`;
-            const link = `${proto}://${user}@${item.ip}:${port}?encryption=none&security=none&type=ws&host=${workerDomain}&path=${wsPath}#${encodeURIComponent(wsNodeName)}`;
+            const link = `${proto}://${user}@${safeIP}:${port}?encryption=none&security=none&type=ws&host=${workerDomain}&path=${encodedPath}#${encodeURIComponent(wsNodeName)}`;
             links.push(link);
         } else {
             const wsNodeName = `${nodeName}-${port}-WS-TLS`;
-            const link = `${proto}://${user}@${item.ip}:${port}?encryption=none&security=tls&sni=${workerDomain}&fp=chrome&type=ws&host=${workerDomain}&path=${wsPath}#${encodeURIComponent(wsNodeName)}`;
+            const link = `${proto}://${user}@${safeIP}:${port}?encryption=none&security=tls&sni=${workerDomain}&fp=chrome&type=ws&host=${workerDomain}&path=${encodedPath}#${encodeURIComponent(wsNodeName)}`;
             links.push(link);
         }
     });
@@ -522,102 +529,74 @@ async function handleSubscriptionRequest(request, user, customDomain, piu, ipv4E
         }
     }
 
-    // GitHub优选 / 优选API
-    if (egi) {
+    // GitHub优选 / 优选API（统一支持单URL、多URL合并与混合列表）
+    if (egi && piu) {
         try {
-            // 检查是否是优选API URL（以https://开头）
-            if (piu && piu.toLowerCase().startsWith('https://')) {
-                // 从优选API获取IP列表
-                const 优选API的IP = await 请求优选API([piu]);
-                if (优选API的IP && 优选API的IP.length > 0) {
-                    // 解析IP字符串格式：IP:端口#备注
-                    const IP列表 = 优选API的IP.map(原始地址 => {
-                        // 统一正则: 匹配 域名/IPv4/IPv6地址 + 可选端口 + 可选备注
-                        const regex = /^(\[[\da-fA-F:]+\]|[\d.]+|[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*)(?::(\d+))?(?:#(.+))?$/;
-                        const match = 原始地址.match(regex);
+            const rawEntries = String(piu)
+                .split(/[\r\n,;，]+/)
+                .map(s => s.trim())
+                .filter(Boolean);
+            const 优选API = new Set();
+            const 优选IP = [];
+            const 其他节点 = [];
 
-                        if (match) {
-                            const 节点地址 = match[1].replace(/[\[\]]/g, ''); // 移除IPv6的方括号
-                            const 节点端口 = match[2] || 443;
-                            const 节点备注 = match[3] || 节点地址;
-                            return {
-                                ip: 节点地址,
-                                port: parseInt(节点端口),
-                                name: 节点备注
-                            };
-                        }
-                        return null;
-                    }).filter(item => item !== null);
-                    
-                    if (IP列表.length > 0) {
-                        const hasProtocol = evEnabled || etEnabled || vmEnabled;
-                        const useVL = hasProtocol ? evEnabled : true;
-                        
-                        if (useVL) {
-                            finalLinks.push(...generateLinksFromNewIPs(IP列表, user, nodeDomain, wsPath));
-                        }
-                    }
+            for (const entry of rawEntries) {
+                if (/^https?:\/\//i.test(entry)) {
+                    优选API.add(entry);
+                } else if (entry.includes('://')) {
+                    其他节点.push(entry);
+                } else {
+                    优选IP.push(entry);
                 }
-            } else if (piu && piu.includes('\n')) {
-                // 支持多行文本，包含混合格式（优选API URL + IP列表）
-                const 完整优选列表 = await 整理成数组(piu);
-                const 优选API = [], 优选IP = [], 其他节点 = [];
-                
-                for (const 元素 of 完整优选列表) {
-                    if (元素.toLowerCase().startsWith('https://')) {
-                        优选API.push(元素);
-                    } else if (元素.toLowerCase().includes('://')) {
-                        其他节点.push(元素);
-                    } else {
-                        优选IP.push(元素);
-                    }
-                }
-                
-                // 从优选API获取IP
-                if (优选API.length > 0) {
-                    const 优选API的IP = await 请求优选API(优选API);
-                    优选IP.push(...优选API的IP);
-                }
-                
-                // 解析所有IP并生成节点
-                if (优选IP.length > 0) {
-                    const IP列表 = 优选IP.map(原始地址 => {
-                        const regex = /^(\[[\da-fA-F:]+\]|[\d.]+|[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*)(?::(\d+))?(?:#(.+))?$/;
-                        const match = 原始地址.match(regex);
+            }
 
-                        if (match) {
-                            const 节点地址 = match[1].replace(/[\[\]]/g, '');
-                            const 节点端口 = match[2] || 443;
-                            const 节点备注 = match[3] || 节点地址;
-                            return {
-                                ip: 节点地址,
-                                port: parseInt(节点端口),
-                                name: 节点备注
-                            };
-                        }
-                        return null;
-                    }).filter(item => item !== null);
-                    
-                    if (IP列表.length > 0) {
-                        const hasProtocol = evEnabled || etEnabled || vmEnabled;
-                        const useVL = hasProtocol ? evEnabled : true;
-                        
-                        if (useVL) {
-                            finalLinks.push(...generateLinksFromNewIPs(IP列表, user, nodeDomain, wsPath));
-                        }
-                    }
+            if (优选API.size > 0) {
+                const 优选API的IP = await 请求优选API(Array.from(优选API), '443', 5000);
+                优选IP.push(...优选API的IP);
+            }
+
+            if (优选IP.length > 0) {
+                const regex = /^(\[[\da-fA-F:]+\]|[\d.]+|[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]*[a-zA-Z0-9])?)*)(?::(\d+))?(?:#(.+))?$/;
+                const seen = new Set();
+                const IP列表 = [];
+
+                for (const 原始地址 of 优选IP) {
+                    const match = 原始地址.match(regex);
+                    if (!match) continue;
+
+                    const 节点地址 = match[1].replace(/[\[\]]/g, '');
+                    if (/(^|\.)updated\.at$/i.test(节点地址)) continue;
+
+                    const isIPv6 = 节点地址.includes(':');
+                    const isIPv4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(节点地址);
+                    if ((isIPv6 && !ipv6Enabled) || (isIPv4 && !ipv4Enabled)) continue;
+
+                    const portNum = parseInt(match[2] || '443', 10);
+                    if (!portNum || portNum < 1 || portNum > 65535) continue;
+
+                    const dedupeKey = `${节点地址.toLowerCase()}:${portNum}`;
+                    if (seen.has(dedupeKey)) continue;
+                    seen.add(dedupeKey);
+
+                    IP列表.push({
+                        ip: 节点地址,
+                        port: portNum,
+                        name: match[3] || 节点地址
+                    });
                 }
-            } else {
-                // 原有的GitHub优选逻辑（单URL）
-                const newIPList = await fetchAndParseNewIPs(piu);
-                if (newIPList.length > 0) {
+
+                if (IP列表.length > 0) {
                     const hasProtocol = evEnabled || etEnabled || vmEnabled;
                     const useVL = hasProtocol ? evEnabled : true;
-                    
+
                     if (useVL) {
-                        finalLinks.push(...generateLinksFromNewIPs(newIPList, user, nodeDomain, wsPath));
+                        finalLinks.push(...generateLinksFromNewIPs(IP列表, user, nodeDomain, wsPath, disableNonTLS));
                     }
                 }
+            }
+
+            if (其他节点.length > 0) {
+                finalLinks.push(...其他节点);
             }
         } catch (error) {
             console.error('获取优选IP失败:', error);
@@ -674,34 +653,36 @@ function generateClashConfig(links) {
     links.forEach((link, index) => {
         const name = decodeURIComponent(link.split('#')[1] || `节点${index + 1}`);
         proxyNames.push(name);
-        const server = link.match(/@([^:]+):(\d+)/)?.[1] || '';
-        const port = link.match(/@[^:]+:(\d+)/)?.[1] || '443';
+        const addrMatch = link.match(/@(\[[^\]]+\]|[^:\/?#]+):(\d+)/);
+        const server = (addrMatch?.[1] || '').replace(/^\[|\]$/g, '');
+        const port = parseInt(addrMatch?.[2] || '443', 10);
         const uuid = link.match(/vless:\/\/([^@]+)@/)?.[1] || '';
         const tls = link.includes('security=tls');
-        const path = link.match(/path=([^&#]+)/)?.[1] || '/';
+        const rawPath = link.match(/path=([^&#]+)/)?.[1] || '/';
+        const path = decodeURIComponent(rawPath);
         const host = link.match(/host=([^&#]+)/)?.[1] || '';
         const sni = link.match(/sni=([^&#]+)/)?.[1] || '';
         
-        yaml += `  - name: ${name}\n`;
+        yaml += `  - name: ${JSON.stringify(name)}\n`;
         yaml += `    type: vless\n`;
-        yaml += `    server: ${server}\n`;
+        yaml += `    server: ${JSON.stringify(server)}\n`;
         yaml += `    port: ${port}\n`;
-        yaml += `    uuid: ${uuid}\n`;
+        yaml += `    uuid: ${JSON.stringify(uuid)}\n`;
         yaml += `    tls: ${tls}\n`;
         yaml += `    network: ws\n`;
         yaml += `    ws-opts:\n`;
-        yaml += `      path: ${path}\n`;
+        yaml += `      path: ${JSON.stringify(path)}\n`;
         yaml += `      headers:\n`;
-        yaml += `        Host: ${host}\n`;
+        yaml += `        Host: ${JSON.stringify(host)}\n`;
         if (sni) {
-            yaml += `    servername: ${sni}\n`;
+            yaml += `    servername: ${JSON.stringify(sni)}\n`;
         }
     });
     
     yaml += '\nproxy-groups:\n';
     yaml += '  - name: PROXY\n';
     yaml += '    type: select\n';
-    yaml += `    proxies: [${proxyNames.map(n => `'${n}'`).join(', ')}]\n`;
+    yaml += `    proxies: [${proxyNames.map(n => JSON.stringify(n)).join(', ')}]\n`;
     yaml += '\nrules:\n';
     yaml += '  - DOMAIN-SUFFIX,local,DIRECT\n';
     yaml += '  - IP-CIDR,127.0.0.0/8,DIRECT\n';
@@ -716,7 +697,12 @@ function generateSurgeConfig(links) {
     let config = '[Proxy]\n';
     links.forEach(link => {
         const name = decodeURIComponent(link.split('#')[1] || '节点');
-        config += `${name} = vless, ${link.match(/@([^:]+):(\d+)/)?.[1] || ''}, ${link.match(/@[^:]+:(\d+)/)?.[1] || '443'}, username=${link.match(/vless:\/\/([^@]+)@/)?.[1] || ''}, tls=${link.includes('security=tls')}, ws=true, ws-path=${link.match(/path=([^&#]+)/)?.[1] || '/'}, ws-headers=Host:${link.match(/host=([^&#]+)/)?.[1] || ''}\n`;
+        const addrMatch = link.match(/@(\[[^\]]+\]|[^:\/?#]+):(\d+)/);
+        const server = (addrMatch?.[1] || '').replace(/^\[|\]$/g, '');
+        const port = addrMatch?.[2] || '443';
+        const rawPath = link.match(/path=([^&#]+)/)?.[1] || '/';
+        const path = decodeURIComponent(rawPath);
+        config += `${name} = vless, ${server}, ${port}, username=${link.match(/vless:\/\/([^@]+)@/)?.[1] || ''}, tls=${link.includes('security=tls')}, ws=true, ws-path=${path}, ws-headers=Host:${link.match(/host=([^&#]+)/)?.[1] || ''}\n`;
     });
     config += '\n[Proxy Group]\nPROXY = select, ' + links.map((_, i) => decodeURIComponent(links[i].split('#')[1] || `节点${i + 1}`)).join(', ') + '\n';
     return config;
@@ -1256,9 +1242,9 @@ function generateHomePage(scuValue) {
             </div>
             
             <div class="form-group" id="githubUrlGroup" style="margin-top: 12px;">
-                <label>GitHub优选URL（可选）</label>
-                <input type="text" id="githubUrl" placeholder="留空则使用默认地址" style="font-size: 15px;">
-                <small style="display: block; margin-top: 6px; color: #86868b; font-size: 13px;">自定义优选IP列表来源URL，留空则使用默认地址</small>
+                <label>GitHub优选URL（可选，支持多源合并）</label>
+                <textarea id="githubUrl" rows="3" placeholder="支持填写多个优选URL（每行一个，或用英文逗号分隔），也支持混填 IP:端口#备注；留空则使用默认地址" style="width: 100%; padding: 14px 16px; font-size: 15px; font-weight: 400; color: #1d1d1f; background: rgba(142, 142, 147, 0.12); border: none; border-radius: 12px; outline: none; resize: vertical; min-height: 90px; font-family: inherit;"></textarea>
+                <small style="display: block; margin-top: 6px; color: #86868b; font-size: 13px;">支持同时合并多个优选列表（每行一个URL或英文逗号分隔），自动去重并过滤时间戳假节点，留空则使用默认地址</small>
             </div>
             
             <div class="form-group" style="margin-top: 24px;">
@@ -1461,7 +1447,10 @@ function generateHomePage(scuValue) {
             const ispUnicom = document.getElementById('ispUnicom').checked;
             const ispTelecom = document.getElementById('ispTelecom').checked;
             
-            const githubUrl = document.getElementById('githubUrl').value.trim();
+            const githubUrlRaw = document.getElementById('githubUrl').value.trim();
+            const githubUrl = githubUrlRaw
+                ? githubUrlRaw.split(/[\\r\\n,;，]+/).map(s => s.trim()).filter(Boolean).join(',')
+                : '';
             
             const currentUrl = new URL(window.location.href);
             const baseUrl = currentUrl.origin;
@@ -1918,7 +1907,8 @@ export default {
             epd = url.searchParams.get('epd') !== 'no';
             epi = url.searchParams.get('epi') !== 'no';
             egi = url.searchParams.get('egi') !== 'no';
-            const piu = url.searchParams.get('piu') || defaultIPURL;
+            const piuParams = url.searchParams.getAll('piu').map(s => s.trim()).filter(Boolean);
+            const piu = piuParams.length > 0 ? piuParams.join('\n') : (env?.PIU || defaultIPURL);
             
             // 协议选择
             const evEnabled = url.searchParams.get('ev') === 'yes' || (url.searchParams.get('ev') === null && ev);
